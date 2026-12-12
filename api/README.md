@@ -13,8 +13,11 @@ reaped, its numeric process-group ID is no longer used for signals, including
 shutdown escalation. A confirmed completed group remains retired even if the
 number is reused; an unconfirmed surviving group is reported as `UNKNOWN`.
 
-After API restart with unresolved start intent, status returns `UNKNOWN` and
-run/stop return 409. PID presence or absence is not sufficient to regain ownership.
+If process creation is interrupted before the adapter gets a process handle,
+status returns `UNKNOWN` and run/stop return 409. The same guard applies after
+an API restart with unresolved start intent. Observing the launcher and its
+group exit clears that intent, even if nobody calls stop.
+PID presence or absence is not sufficient to regain ownership after a restart.
 This intentionally conservative recovery prevents duplicate processes or signals
 to a reused PID. To recover manually, stop the entire component container, verify
 that its process namespace has been destroyed, back up the state directory, and

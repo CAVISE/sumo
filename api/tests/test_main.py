@@ -164,18 +164,27 @@ def test_shutdown_stops_tracked_process(api, process):
     process.wait.assert_awaited_once()
 
 
-def test_shutdown_kills_after_timeout(api, process, monkeypatch):
+def test_shutdown_kills_after_timeout(api, process, monkeypatch, tmp_path):
+    """Escalation can release the reservation only after the group exits."""
+
     async def timeout(awaitable, timeout):
         awaitable.close()
         raise asyncio.TimeoutError()
 
     monkeypatch.setattr(api.asyncio, "wait_for", timeout)
     with TestClient(api.app):
-        pass
+        # SQLite belongs to the API thread. Simulate an existing reservation on disk.
+        storage = api.Occupancy(tmp_path)
+        storage.reserve()
+        storage.started(process.pid)
+        storage.close()
     assert process.send_signal.call_args_list == [call(process.pid, api.signal.SIGINT), call(process.pid, api.signal.SIGKILL)]
     process.kill.assert_not_called()
     process.wait.assert_awaited_once()
     assert process.returncode == 0
+    restored = api.Occupancy(tmp_path)
+    assert not restored.uncertain
+    restored.close()
 
 
 def test_shutdown_after_process_disappears(api, process, monkeypatch):
@@ -219,3 +228,46 @@ def test_reaped_launcher_never_signals_unverified_group(api, client, process, mo
     with TestClient(api.app):
         pass
     process.send_signal.assert_not_called()
+
+
+def test_status_releases_durable_intent_on_natural_exit(api, process, tmp_path, monkeypatch):
+    """A supervisor may skip stop after seeing FAILED, so a restart must be safe immediately."""
+    process.returncode = 1
+    monkeypatch.setattr(Path, "is_file", lambda path: True)
+    monkeypatch.setattr(api.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    api.process = None
+    with TestClient(api.app) as client:
+        assert client.post("/v1/run?scenario=demo").status_code == 200
+        assert client.get("/v1/status").json()["state"] == "FAILED"
+        restored = api.Occupancy(tmp_path)
+        assert not restored.uncertain
+        restored.close()
+    process.send_signal.assert_not_called()
+
+
+def test_interrupted_spawn_blocks_reuse(api, monkeypatch, tmp_path):
+    """Cancellation can lose the child handle. Keep the reservation until verified cleanup."""
+    spawn = AsyncMock(side_effect=asyncio.CancelledError)
+    signal_group = Mock()
+    monkeypatch.setattr(api.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(api.os, "killpg", signal_group)
+    monkeypatch.setattr(Path, "is_file", lambda path: True)
+
+    async def check():
+        async with api.application_lifespan(api.app):
+            with pytest.raises(asyncio.CancelledError):
+                await api.run("demo")
+            assert (await api.status())["state"] == "UNKNOWN"
+            with pytest.raises(api.HTTPException) as start_error:
+                await api.run("demo")
+            assert start_error.value.status_code == 409
+            with pytest.raises(api.HTTPException) as stop_error:
+                await api.stop()
+            assert stop_error.value.status_code == 409
+
+    asyncio.run(check())
+    spawn.assert_awaited_once()
+    signal_group.assert_not_called()
+    restored = api.Occupancy(tmp_path)
+    assert restored.uncertain
+    restored.close()

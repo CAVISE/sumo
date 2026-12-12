@@ -30,6 +30,8 @@ paths:
           content:
             application/json:
               schema: {}
+        '409':
+          description: Previous execution ownership is unknown
         '422':
           description: Validation Error
           content:
@@ -46,6 +48,8 @@ paths:
           content:
             application/json:
               schema: {}
+        '409':
+          description: Previous execution ownership is unknown
 components:
   schemas:
     HTTPValidationError:

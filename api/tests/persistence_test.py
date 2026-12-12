@@ -2,6 +2,7 @@
 
 import asyncio
 
+import pytest
 from fastapi import HTTPException
 from api.persistence import Occupancy
 
@@ -28,12 +29,12 @@ def test_unknown_adapter_rejects_start_and_stop(tmp_path, monkeypatch):
 
     async def exercise():
         assert (await main.status())["state"] == "UNKNOWN"
-        try:
+        with pytest.raises(HTTPException) as start_error:
+            await main.run("demo")
+        assert start_error.value.status_code == 409
+        with pytest.raises(HTTPException) as stop_error:
             await main.stop()
-        except HTTPException as error:
-            assert error.status_code == 409
-        else:
-            raise AssertionError("uncertain stop was accepted")
+        assert stop_error.value.status_code == 409
 
     asyncio.run(exercise())
     store.close()

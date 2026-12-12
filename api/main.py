@@ -23,7 +23,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        if process is not None:
+        if process is not None and not occupancy.uncertain:
             current = process
             try:
                 await stop()
@@ -37,6 +37,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     await current.wait()
                 else:
                     logger.warning("Launcher already reaped; refusing to signal an unverified group: pid=%s", current.pid)
+                if process is current and _group_complete(current):
+                    _record_stopped(current)
 
 
 occupancy: Occupancy | None = None
@@ -96,6 +98,17 @@ async def _wait_for_group(current: asyncio.subprocess.Process) -> None:
         await asyncio.sleep(0.1)
 
 
+def _record_stopped(current: asyncio.subprocess.Process) -> None:
+    """Release the completed group under the lifecycle lock and retain its result."""
+    global process, stop_requested, last_pid, last_returncode
+    if occupancy is not None:
+        occupancy.clear()
+    last_pid = current.pid
+    last_returncode = current.returncode
+    process = None
+    stop_requested = False
+
+
 @app.middleware("http")
 async def log_requests(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     """Report expected rejections and translate operating-system failures."""
@@ -113,31 +126,31 @@ async def log_requests(request: Request, call_next: Callable[[Request], Awaitabl
 
 @router.get("/status")
 async def status():
-    if occupancy is not None and occupancy.uncertain:
-        return {"state": "UNKNOWN", "pid": None, "returncode": None}
     async with process_lock:
+        if occupancy is not None and occupancy.uncertain:
+            return {"state": "UNKNOWN", "pid": None, "returncode": None}
+        if process is not None and _group_complete(process):
+            _record_stopped(process)
         if process is None:
             state = "IDLE" if last_pid is None else ("STOPPED" if last_returncode == 0 else "FAILED")
             return {"state": state, "pid": last_pid, "returncode": last_returncode}
-        if _group_complete(process):
-            state = "STOPPED" if process.returncode == 0 else "FAILED"
-        elif process.returncode is not None:
+        if process.returncode is not None:
             state = "UNKNOWN"
         else:
             state = "STOPPING" if stop_requested else "RUNNING"
         return {"state": state, "pid": process.pid, "returncode": process.returncode}
 
 
-@router.post("/run")
+@router.post("/run", responses={409: {"description": "Previous execution ownership is unknown"}})
 async def run(scenario: str):
     global process, stop_requested
     logger.info("Run requested: scenario=%s", scenario)
     async with process_lock:
         if occupancy is not None and occupancy.uncertain:
             raise HTTPException(409, "Previous execution ownership is unknown; verify container cleanup")
-        if process is None or _group_complete(process):
-            if occupancy is not None:
-                occupancy.clear()
+        if process is not None and _group_complete(process):
+            _record_stopped(process)
+        if process is None:
             assets_root = Path("/home/sumo/assets").resolve()
             config_path = (assets_root / scenario / f"{Path(scenario).name}.sumocfg").resolve()
             if not config_path.is_relative_to(assets_root):
@@ -154,6 +167,11 @@ async def run(scenario: str):
                 if occupancy is not None:
                     occupancy.clear()
                 raise
+            except BaseException:
+                # Cancellation may arrive after the child was created but before we got its handle.
+                if occupancy is not None:
+                    occupancy.uncertain = True
+                raise
             if occupancy is not None:
                 occupancy.started(process.pid)
             stop_requested = False
@@ -164,13 +182,13 @@ async def run(scenario: str):
             return {"message": f"Process {process} already in progress"}
 
 
-@router.post("/stop")
+@router.post("/stop", responses={409: {"description": "Previous execution ownership is unknown"}})
 async def stop():
-    global process, stop_requested, last_pid, last_returncode
-    if occupancy is not None and occupancy.uncertain:
-        raise HTTPException(409, "Cannot signal a process whose ownership is unknown")
+    global stop_requested
     logger.info("Stop requested")
     async with process_lock:
+        if occupancy is not None and occupancy.uncertain:
+            raise HTTPException(409, "Cannot signal a process whose ownership is unknown")
         if process is not None:
             if process.returncode is None and not stop_requested:
                 try:
@@ -190,12 +208,7 @@ async def stop():
         async with process_lock:
             if process is current:
                 logger.info("Process stopped: pid=%s returncode=%s", current.pid, current.returncode)
-                last_pid = current.pid
-                last_returncode = current.returncode
-                if occupancy is not None:
-                    occupancy.clear()
-                process = None
-                stop_requested = False
+                _record_stopped(current)
     return await status()
 
 
